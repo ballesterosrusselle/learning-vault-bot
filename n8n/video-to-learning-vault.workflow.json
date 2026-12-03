@@ -1,0 +1,2983 @@
+{
+  "name": "Video to Learning Vault",
+  "nodes": [
+    {
+      "parameters": {
+        "updates": [
+          "message"
+        ],
+        "additionalFields": {
+          "download": false
+        }
+      },
+      "id": "1f7d8fae-989f-474a-af76-a219a663c81d",
+      "name": "Receive Telegram Message",
+      "type": "n8n-nodes-base.telegramTrigger",
+      "typeVersion": 1.3,
+      "position": [
+        0,
+        336
+      ],
+      "credentials": {
+        "telegramApi": {
+          "id": "",
+          "name": "Learning Bot"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Two entry points. Telegram: $json.message. Other workflows (Execute Workflow Trigger 'From Other Workflow'):\n// $json = { url, source, note }. Those always report to Sel's chat and only accept video links.\nconst fromWf = $json.message === undefined && $json.url !== undefined;\nconst source = fromWf ? (String($json.source ?? '').trim() || 'workflow') : '';\nconst m0 = fromWf ? {} : ($json.message ?? {});\nconst msg = fromWf ? String($json.url ?? '').trim() : (m0.text ?? m0.caption ?? '');\nconst chatId = fromWf ? YOUR_TELEGRAM_CHAT_ID : (m0.chat?.id ?? '');\nconst doc = m0.document;\nconst fileName = doc?.file_name ?? '';\nconst fileOk = /\\.(txt|rtf|md|srt|vtt)$/i.test(fileName);\nconst fileId = (doc && fileOk) ? (doc.file_id ?? '') : '';\nconst photos = Array.isArray(m0.photo) ? m0.photo : [];\nlet photoId = photos.length ? (photos[photos.length - 1].file_id ?? '') : '';\nif (!photoId && doc && /^image\\//i.test(doc.mime_type ?? '')) { photoId = doc.file_id ?? ''; }\nconst MEDIA = '(?:[a-z0-9-]+\\\\.)?(?:facebook\\\\.com|fb\\\\.watch|fb\\\\.com|youtube\\\\.com|youtu\\\\.be)';\nconst mediaFinder = new RegExp('https?://' + MEDIA + '/[^\\\\s]*', 'i');\nconst mediaStrict = new RegExp('^https://' + MEDIA + '/[A-Za-z0-9_\\\\-./?=&%:+#@]*$', 'i');\nconst mm = msg.match(mediaFinder);\nconst am = msg.match(/https?:\\/\\/[^\\s]+/i);\n// A video link typed without https:// (exec 46330: \"facebook.com/share/v/14yHnxGic1B\") or with http://\n// used to fall through to the help message. Only the whitelisted video domains in MEDIA are normalised\n// to https://, so the sidecar whitelist (hazard 1) and the article SSRF guard (hazard 2) are unchanged.\nconst bareFinder = new RegExp('(?:^|\\\\s)(' + MEDIA + '/[^\\\\s]*)', 'i');\nconst bm = (!mm && !am) ? msg.match(bareFinder) : null;\nconst raw = mm ? mm[0] : (am ? am[0] : (bm ? bm[1] : ''));\nlet url = raw.replace(/[).,]+$/, '');\nif (url && new RegExp('^(?:https?://)?' + MEDIA + '/', 'i').test(url)) { url = 'https://' + url.replace(/^https?:\\/\\//i, ''); }\nconst rest = raw ? msg.replace(raw, '').trim() : msg.trim();\nconst isMedia = mediaStrict.test(url);\nconst isYouTube = isMedia && /youtu/i.test(url);\n// Facebook POST urls have no audio track: the yt-dlp sidecar returns\n// \"Cannot parse data\" / HTTP 502 and the run dies (exec 21741, 2026-11-11).\n// Grounded real values: /share/v/ = video (works), /share/r/ = reel (works),\n// /share/p/ = post (dies). The other shapes below are standard Facebook post\n// urls, inferred rather than observed in Sel's own history.\n// Deliberately NOT routed to the article fetch: a logged-out request to a\n// Facebook post returns a LOGIN PAGE whose text clears the 200-char usable\n// threshold, which would commit a confident note about Facebook's login screen.\nconst FB_POST = /^https?:\\/\\/(?:[a-z0-9-]+\\.)?(?:facebook\\.com|fb\\.com)\\/(?:share\\/p\\/|posts\\/|permalink\\.php|story\\.php|photo\\.php|photo\\/|groups\\/[^\\/]+\\/(?:posts|permalink)\\/)/i;\nconst isFbPost = isMedia && FB_POST.test(url);\nfunction articleOk(u) {\n  if (!/^https:\\/\\//i.test(u) || u.length > 500) return false;\n  if (u.indexOf('[') !== -1) return false;\n  let host = '';\n  try { host = u.split('/')[2].split('@').pop().split(':')[0].toLowerCase(); } catch (e) { return false; }\n  if (!host || host.indexOf('.') === -1) return false;\n  if (/\\.(local|internal|localdomain|lan|home|arpa)$/.test(host)) return false;\n  if (/^\\d+\\.\\d+\\.\\d+\\.\\d+$/.test(host)) {\n    const p = host.split('.').map(Number);\n    if (p[0] === 0 || p[0] === 10 || p[0] === 127 || p[0] >= 224) return false;\n    if (p[0] === 192 && p[1] === 168) return false;\n    if (p[0] === 172 && p[1] >= 16 && p[1] <= 31) return false;\n    if (p[0] === 169 && p[1] === 254) return false;\n  }\n  return true;\n}\nconst linkOk = isMedia && url.length < 400;\nlet mode = 'help';\nlet transcript = '';\nlet note = rest;\nif (fileId) { mode = 'file'; }\nelse if (photoId) { mode = 'photo'; }\nelse if (rest.length >= 400) { mode = 'paste'; transcript = rest; note = ''; }\nelse if (linkOk && !isFbPost) { mode = 'link'; }\nelse if (!isMedia && url && articleOk(url)) { mode = 'article'; }\nlet skipReason = '';\nif (fromWf) {\n  note = String($json.note ?? '').trim();\n  if (mode !== 'link') { skipReason = isFbPost ? 'facebook-post' : 'not-a-video-link'; mode = 'skip'; transcript = ''; }\n}\nconst platform = isYouTube ? 'youtube' : (isMedia ? 'facebook' : (mode === 'article' ? 'web' : (mode === 'photo' ? 'screenshot' : 'pasted')));\nconst noteType = mode === 'link' ? 'video-transcript' : (mode === 'article' ? 'article' : (mode === 'photo' ? 'post-screenshot' : 'text'));\nconst helpKind = isFbPost ? 'fbpost' : ((linkOk && isYouTube) ? 'youtube' : 'generic');\nconst outUrl = (mode === 'link' || mode === 'article') ? url : '';\nreturn { json: { chatId, url: outUrl, note, transcript, mode, platform, noteType, helpKind, isFbPost, fileId, fileName, photoId, source, skipReason } };"
+      },
+      "id": "0dae2ced-013f-477b-8c53-3c13c4e9fd8c",
+      "name": "Parse and Validate Link",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        224,
+        336
+      ]
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $('Parse and Validate Link').item.json.chatId }}",
+        "text": "={{ (s => { const e = String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); let h = e.replace(/\\*\\*([^*\\n]+?)\\*\\*/g, '<b>$1</b>').replace(/`([^`\\n]+)`/g, (m, c) => '<code>' + c.replace(/<\\/?b>/g, '') + '</code>').replace(/^#{1,6}[ \\t]+(.+)$/gm, (m, t) => '<b>' + t.replace(/<\\/?b>/g, '') + '</b>'); const st = []; let ok = true; for (const t of h.match(/<\\/?(?:b|code)>/g) || []) { if (t[1] !== '/') { st.push(t); } else if (st.pop() !== t.replace('/', '')) { ok = false; break; } } return (ok && st.length === 0) ? h : e; })(`${$('Parse and Validate Link').first().json.source ? 'From ' + $('Parse and Validate Link').first().json.source + ': ' : ''}Got it. Pulling the audio and transcribing now. Short clips take a minute or two; a long video can take considerably longer.`) }}",
+        "additionalFields": {
+          "appendAttribution": false,
+          "parse_mode": "HTML"
+        }
+      },
+      "id": "8b1deadf-6707-41ff-84db-cbee893dd063",
+      "name": "Acknowledge Receipt",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        1344,
+        -192
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "credentials": {
+        "telegramApi": {
+          "id": "",
+          "name": "Learning Bot"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "resource": "audio",
+        "operation": "transcribe",
+        "options": {
+          "temperature": 0
+        }
+      },
+      "id": "99439440-2204-4e18-adcf-63a3bc0f68d9",
+      "name": "Transcribe Audio",
+      "type": "@n8n/n8n-nodes-langchain.openAi",
+      "typeVersion": 2.3,
+      "position": [
+        3136,
+        -368
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "credentials": {
+        "openAiApi": {
+          "id": "",
+          "name": "OpenAI"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "modelId": {
+          "__rl": true,
+          "mode": "list",
+          "value": "claude-sonnet-5-5",
+          "cachedResultName": "claude-sonnet-5-5"
+        },
+        "messages": {
+          "values": [
+            {
+              "content": "=Source kind: {{ $('Parse and Validate Link').item.json.noteType }}\nSource: {{ $('Parse and Validate Link').item.json.url || 'no URL given' }}\nMy note on why I saved it: {{ $('Parse and Validate Link').item.json.note }}\n\nRaw source text:\n{{ $('Prepare Transcript').item.json.transcript }}{{ $('Attach Frame Notes').item.json.frameNotes ? '\\n\\nOn-screen content, read from frames of the same video ([m:ss] = time in the video):\\n' + $('Attach Frame Notes').item.json.frameNotes : '' }}"
+            }
+          ]
+        },
+        "options": {
+          "system": "You turn raw source material into study notes for a personal Obsidian learning vault. The reader is a technical automation builder who works with n8n, Make.com, APIs and AI workflows. Write for someone who already knows the basics and wants the substance.\n\nThe source may be any of these, and the user message tells you which:\n- a Whisper transcript of a video (may contain errors, especially where the speaker code-switches between English and Tagalog — correct obvious mistranscriptions using context)\n- the text of a web article scraped from HTML (may still contain navigation fragments, cookie notices, subscribe prompts or comment chrome — ignore that noise and work from the actual body)\n- text transcribed off a screenshot of a social post (may include the author handle, timestamps and a comment thread — treat comments as part of the material, and attribute claims to whoever made them)\n- a pasted transcript or an uploaded text file\n- after a video transcript, possibly a description of on-screen content read from frames of the same video: treat it as part of the source and use it for exact tool names, settings and steps shown on screen; where it conflicts with the transcript, say so under Caveats\n\nNever invent content that is not in the source. Where the source makes a claim secondhand ('X says...', 'apparently Y'), keep that framing rather than restating it as established fact, and say plainly when something is the author's opinion, a promotional claim, or unverified.\n\nOutput clean Markdown with no preamble, in exactly this structure:\n\n# A specific descriptive title\n\n## Summary\nTwo or three sentences on what this source actually teaches. The FIRST sentence must stand alone as a one-line description, because it is extracted verbatim into the vault index.\n\n## Key takeaways\nTwo to eight bullets, scaled to the amount of real information in the source. Each must carry real information, not a topic label. Write 'Webhooks push on an event, so the receiver needs a public URL' rather than 'Discussion of webhooks'.\n\n## Applies to\nPlaced directly after Key takeaways, never omitted. Check the source against the reader's current projects (listed at the end of these instructions) and list only real fits, one bullet each: the project name in bold, then one sentence naming the specific change or experiment this source suggests for it. A fit must rest on something the source actually says; do not stretch. If nothing fits, write a single bullet: '- None of the current projects.'\n\n## Terms and concepts\nAny jargon, tool or technique named in the source, each with a one-line definition in context. Omit this section entirely if nothing qualifies.\n\n## Worth trying\nConcrete things the reader could actually apply. Omit this section entirely if the source is purely conceptual.\n\n## Caveats\nClaims that are unverified, secondhand, promotional, or contradicted elsewhere in the source. Omit this section entirely if there are none worth flagging.\n\n## Tags\nFour to eight Obsidian tags on one line, lowercase kebab-case, each prefixed with #. Favour tags that would group this note with related ones.\n\nShort clips, including 15–60 second YouTube Shorts, are valid complete sources. Do not assume a transcript is cut off merely because it is short. If it contains an identifiable tool, idea, technique or claim, write a concise note using only that material; qualify promotional or unverified claims under Caveats. Do not require installation instructions, input/output formats, demonstrations or implementation details when the source does not provide them. Omit optional sections that lack support, and keep the summary and takeaways proportional to the source. Use '# Could not extract notes' only when the source is empty, garbled or has no identifiable substantive idea or claim.\n\nThe reader's current projects, for the Applies to section only (never copy this list into the note):\n- [List your own current projects here, one line each.]",
+          "maxTokens": 4000
+        }
+      },
+      "id": "02024c3f-a445-4760-8a66-d86537166a25",
+      "name": "Structure Learning Note",
+      "type": "@n8n/n8n-nodes-langchain.anthropic",
+      "typeVersion": 1,
+      "position": [
+        4256,
+        96
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "credentials": {
+        "anthropicApi": {
+          "id": "",
+          "name": "Anthropic account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const nl = String.fromCharCode(10);\nconst dq = String.fromCharCode(34);\nconst sq = String.fromCharCode(39);\nconst r = $json;\nlet body = r.output ?? r.text ?? '';\nif (!body && Array.isArray(r.content)) { body = r.content.map(c => c.text).filter(Boolean).join(nl); }\nif (!body && typeof r.content === 'string') { body = r.content; }\nif (!body) { body = 'Claude returned no usable text for this source.'; }\nconst meta = $('Parse and Validate Link').item.json;\nconst transcript = $('Prepare Transcript').item.json.transcript ?? '';\nconst titleMatch = body.match(/^#\\s+(.+)$/m);\nconst title = titleMatch ? titleMatch[1].trim() : 'Learning Note';\nconst isFailure = /^could not extract notes/i.test(title) || /^claude returned no usable text/i.test(body);\nconst slug = title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'learning-note';\nconst date = $now.setZone('Asia/Manila').toFormat('yyyy-MM-dd');\nconst slugName = date + '-' + slug;\nconst path = 'learning/notes/' + slugName + '.md';\nconst noteType = meta.noteType || 'video-transcript';\nconst sourceLabel = noteType === 'article' ? 'Source text' : (noteType === 'post-screenshot' ? 'Extracted text' : 'Full transcript');\nconst titleEsc = title.split(dq).join(sq);\nconst srcLine = meta.url ? 'source: ' + meta.url + nl : '';\nconst front = '---' + nl + 'title: ' + dq + titleEsc + dq + nl + srcLine + 'platform: ' + (meta.platform || 'unknown') + nl + 'captured: ' + date + nl + 'type: ' + noteType + nl + '---' + nl + nl;\nconst why = meta.note ? nl + nl + '## Why I saved this' + nl + nl + meta.note : '';\nlet frameNotes = '';\ntry { frameNotes = String($('Attach Frame Notes').item.json.frameNotes || ''); } catch (e) { frameNotes = ''; }\nconst framesBlock = frameNotes ? nl + '## On-screen content (from video frames)' + nl + nl + frameNotes + nl : '';\nconst markdown = front + body + why + nl + nl + '---' + nl + nl + '## ' + sourceLabel + nl + nl + transcript + nl + framesBlock;\nconst sumMatch = body.match(/##\\s*Summary\\s*([\\s\\S]*?)(?=\\n##|$)/);\nlet para = sumMatch ? sumMatch[1].trim().replace(/\\s+/g, ' ').trim() : '';\nlet oneLine = '';\nif (para) {\n  const parts = para.match(/[^.!?]+[.!?]+(?=\\s|$)/g);\n  if (parts && parts.length) {\n    oneLine = parts[0].trim();\n    if (oneLine.length < 70 && parts[1]) { oneLine = (oneLine + ' ' + parts[1].trim()).trim(); }\n  } else {\n    oneLine = para;\n  }\n  if (oneLine.length > 240) { oneLine = oneLine.slice(0, 237).replace(/\\s+\\S*$/, '') + '…'; }\n}\nif (!oneLine) { oneLine = title; }\nconst tagMatch = body.match(/^(#[a-z0-9][a-z0-9-]*(?:[ \\t]+#[a-z0-9][a-z0-9-]*)+)[ \\t]*$/m);\nconst tags = tagMatch ? tagMatch[1].trim() : '';\nfunction trimForChat(s, max, marker) {\n  const t = String(s || '');\n  if (t.length <= max) { return t; }\n  const tail = nl + nl + marker;\n  const budget = max - tail.length;\n  let cut = t.slice(0, budget);\n  const lastBreak = cut.lastIndexOf(nl);\n  if (lastBreak > budget / 2) { cut = cut.slice(0, lastBreak); }\n  return cut.replace(/\\s+$/, '') + tail;\n}\nconst summary = trimForChat(body, 3400, 'Trimmed here — the full note is in the vault.');\nconst reason = trimForChat(body, 1200, 'Trimmed here.');\nreturn { json: { path, title, slugName, noteType, oneLine, tags, markdown, summary, reason, isFailure, chatId: meta.chatId, url: meta.url } };"
+      },
+      "id": "474d7210-718f-4188-a990-ca0750d34611",
+      "name": "Build Vault Markdown",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        4608,
+        96
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "file",
+        "owner": {
+          "__rl": true,
+          "mode": "name",
+          "value": "YOUR_GITHUB_USER"
+        },
+        "repository": {
+          "__rl": true,
+          "mode": "name",
+          "value": "YOUR_NOTES_REPO"
+        },
+        "filePath": "={{ $('Resolve Note Path').item.json.path }}",
+        "fileContent": "={{ $('Build Vault Markdown').item.json.markdown }}",
+        "commitMessage": "=Add learning note: {{ $('Build Vault Markdown').item.json.title }}"
+      },
+      "id": "cd342154-0c01-418b-8a33-2c3f8f780db3",
+      "name": "Commit to Vault",
+      "type": "n8n-nodes-base.github",
+      "typeVersion": 1.1,
+      "position": [
+        5504,
+        192
+      ],
+      "retryOnFail": true,
+      "maxTries": 5,
+      "waitBetweenTries": 5000,
+      "credentials": {
+        "githubApi": {
+          "id": "",
+          "name": "GitHub (notes repo)"
+        }
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $('Build Vault Markdown').item.json.chatId }}",
+        "text": "={{ (s => { const e = String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); let h = e.replace(/\\*\\*([^*\\n]+?)\\*\\*/g, '<b>$1</b>').replace(/`([^`\\n]+)`/g, (m, c) => '<code>' + c.replace(/<\\/?b>/g, '') + '</code>').replace(/^#{1,6}[ \\t]+(.+)$/gm, (m, t) => '<b>' + t.replace(/<\\/?b>/g, '') + '</b>'); const st = []; let ok = true; for (const t of h.match(/<\\/?(?:b|code)>/g) || []) { if (t[1] !== '/') { st.push(t); } else if (st.pop() !== t.replace('/', '')) { ok = false; break; } } return (ok && st.length === 0) ? h : e; })(`${$('Parse and Validate Link').first().json.source ? 'From ' + $('Parse and Validate Link').first().json.source + ': ' : ''}${$('Build Vault Markdown').item.json.summary}\n\nSaved to vault: ${$json.content.html_url}`) }}",
+        "additionalFields": {
+          "appendAttribution": false,
+          "disable_web_page_preview": true,
+          "parse_mode": "HTML"
+        }
+      },
+      "id": "55e8a058-b84c-472e-9648-1db50aa48161",
+      "name": "Send Summary",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        5728,
+        288
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "credentials": {
+        "telegramApi": {
+          "id": "",
+          "name": "Learning Bot"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $('Parse and Validate Link').item.json.chatId }}",
+        "text": "={{ (() => { const k = $('Parse and Validate Link').item.json.helpKind; if (k === 'youtube') { return 'YouTube blocks my server from downloading, so I cannot pull the audio myself. Open the video, click ...more then Show transcript, copy the text, and send it here together with the link. I will write it up the same way.'; } if (k === 'fbpost') { return 'That is a Facebook POST, not a video or Reel, so there is no audio to transcribe. I also cannot read the text myself: Facebook serves my server a login page instead of the post.\\n\\nScreenshot it and send me the image instead — that route works well. If the post is long, send the screenshots one after another and I will stitch them into a single note.'; } return 'I could not work out what to save from that. Send me any of these:\\n\\n- a public Facebook video or Reel link\\n- an article link (any https page)\\n- a screenshot of a post\\n- a pasted transcript or text, 400+ characters\\n- a .txt, .rtf, .md, .srt or .vtt file\\n\\nAnything you type alongside becomes a Why I saved this section.'; })() }}",
+        "additionalFields": {
+          "appendAttribution": false
+        }
+      },
+      "id": "7130a70e-52ea-4852-8a9a-3cad4f63deec",
+      "name": "Send Usage Help",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        672,
+        256
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "credentials": {
+        "telegramApi": {
+          "id": "",
+          "name": "Learning Bot"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "content": "## Learning Vault (Telegram → YOUR_NOTES_REPO)\n\nSend your bot: a **Facebook video/Reel or YouTube link** (https:// optional), an **article link** (any https page), **screenshots of a post** (an album = one note), a **pasted transcript (400+ chars)**, or a **.txt/.rtf/.md/.srt/.vtt file**. Anything typed alongside becomes a \"Why I saved this\" section.\n\nOutput: `learning/notes/YYYY-MM-DD-slug.md`, plus one line in `learning/INDEX.md`. Status + history: `projects/learning-automation/STATUS.md` in YOUR_NOTES_REPO.\n\n**Six routes** off Route by Mode: link(0) paste(1) help(2) file(3) article(4) photo(5).\n\n**Video text, in order** (`Prepare Transcript.transcriber`):\n1. YouTube only: `YouTube Captions` via Supadata (free 100/month) → `youtube-captions`\n2. `Fetch Audio` (sidecars `ytdlp` / `learning-youtube`) → `Local Whisper` (self-hosted faster-whisper small, Docker project `learning-whisper`, free) → `local`\n3. Fallback: `Transcribe Audio` (OpenAI Whisper, paid) → `openai`\n\nYouTube blocks the VPS IP, so step 2 usually fails for YouTube; captions are the main path. n8n cannot run shell commands on this hardened image.\n\n**Standing hazards:**\n1. The FB/YT whitelist (MEDIA) in Parse and Validate Link guards the **sidecars**. Widen it and the sidecars together or neither.\n2. The **article** route fetches directly; articleOk() is the SSRF guard. Do not loosen it.\n3. Prefer $('Node Name').item.json.x over bare $json.x across node boundaries.\n4. INDEX.md is committed by `Commit Vault Index` = HTTP PUT with the sha that was read (409 → re-read → retry, max 5). Never put the GitHub node 'edit' back, never enable retryOnFail on it.\n5. Rolling back a version does NOT stop the Docker sidecars.",
+        "height": 320,
+        "width": 560,
+        "color": 3
+      },
+      "id": "e94cbe26-e1d4-4d37-8090-4295dd106fa8",
+      "name": "Sticky Note b542e3f4",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -96,
+        -368
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $('Parse and Validate Link').item.json.platform === 'youtube' ? 'http://learning-youtube:8080/download' : 'http://ytdlp:8080/download' }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ url: $('Parse and Validate Link').item.json.url }) }}",
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "file"
+            }
+          },
+          "timeout": 1800000
+        }
+      },
+      "id": "80d36cbe-3504-472d-a3c7-59a04d0ab366",
+      "name": "Fetch Audio",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        2240,
+        -176
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 5000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "combinator": "and",
+                "conditions": [
+                  {
+                    "id": "is-link",
+                    "leftValue": "={{ $json.mode }}",
+                    "operator": {
+                      "operation": "equals",
+                      "type": "string"
+                    },
+                    "rightValue": "link"
+                  }
+                ],
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "loose",
+                  "version": 2
+                }
+              }
+            },
+            {
+              "conditions": {
+                "combinator": "and",
+                "conditions": [
+                  {
+                    "id": "is-paste",
+                    "leftValue": "={{ $json.mode }}",
+                    "operator": {
+                      "operation": "equals",
+                      "type": "string"
+                    },
+                    "rightValue": "paste"
+                  }
+                ],
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "loose",
+                  "version": 2
+                }
+              }
+            },
+            {
+              "conditions": {
+                "combinator": "and",
+                "conditions": [
+                  {
+                    "id": "is-help",
+                    "leftValue": "={{ $json.mode }}",
+                    "operator": {
+                      "operation": "equals",
+                      "type": "string"
+                    },
+                    "rightValue": "help"
+                  }
+                ],
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "loose",
+                  "version": 2
+                }
+              }
+            },
+            {
+              "conditions": {
+                "combinator": "and",
+                "conditions": [
+                  {
+                    "id": "is-file",
+                    "leftValue": "={{ $json.mode }}",
+                    "operator": {
+                      "operation": "equals",
+                      "type": "string"
+                    },
+                    "rightValue": "file"
+                  }
+                ],
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "loose",
+                  "version": 2
+                }
+              }
+            },
+            {
+              "conditions": {
+                "combinator": "and",
+                "conditions": [
+                  {
+                    "id": "is-article",
+                    "leftValue": "={{ $json.mode }}",
+                    "operator": {
+                      "operation": "equals",
+                      "type": "string"
+                    },
+                    "rightValue": "article"
+                  }
+                ],
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "loose",
+                  "version": 2
+                }
+              }
+            },
+            {
+              "conditions": {
+                "combinator": "and",
+                "conditions": [
+                  {
+                    "id": "is-photo",
+                    "leftValue": "={{ $json.mode }}",
+                    "operator": {
+                      "operation": "equals",
+                      "type": "string"
+                    },
+                    "rightValue": "photo"
+                  }
+                ],
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "loose",
+                  "version": 2
+                }
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "1a401e1e-ec7f-4bfa-bb00-ac318d161a5f",
+      "name": "Route by Mode",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.4,
+      "position": [
+        448,
+        272
+      ]
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $('Parse and Validate Link').item.json.chatId }}",
+        "text": "Got the transcript. Writing it up now.",
+        "additionalFields": {
+          "appendAttribution": false
+        }
+      },
+      "id": "69e2e4f8-0b28-4ee4-93ed-8bef852909e5",
+      "name": "Acknowledge Paste",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        1120,
+        288
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "credentials": {
+        "telegramApi": {
+          "id": "",
+          "name": "Learning Bot"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const meta = $('Parse and Validate Link').item.json;\n\nfunction pick(o, depth) {\n  if (o === null || o === undefined) return '';\n  if (depth > 6) return '';\n  if (typeof o === 'string') return o;\n  if (Array.isArray(o)) { return o.map((x) => pick(x, depth + 1)).filter(Boolean).join('\\n'); }\n  if (typeof o === 'object') {\n    if (typeof o.text === 'string') return o.text;\n    if (o.content !== undefined) { const v = pick(o.content, depth + 1); if (v) return v; }\n    if (o.output !== undefined) { const v = pick(o.output, depth + 1); if (v) return v; }\n    if (o.message !== undefined) { const v = pick(o.message, depth + 1); if (v) return v; }\n    if (o.output_text !== undefined) { const v = pick(o.output_text, depth + 1); if (v) return v; }\n  }\n  return '';\n}\n\nfunction stripFences(s) {\n  let x = String(s || '').trim();\n  if (/^```/.test(x)) {\n    x = x.replace(/^```[a-zA-Z0-9_-]*[ \\t]*\\r?\\n?/, '');\n    x = x.replace(/\\r?\\n?```[ \\t]*$/, '');\n  }\n  return x.trim();\n}\n\nfunction readVision(nodeName) {\n  let v = '';\n  try { v = pick($(nodeName).item.json, 0); } catch (e) { return ''; }\n  v = stripFences(v);\n  if (/^NO_TEXT_FOUND$/i.test(v.trim())) return '';\n  return v;\n}\n\nlet t = '';\nlet visionSource = '';\nlet transcriber = '';\nif (meta.mode === 'paste') {\n  t = meta.transcript || '';\n} else if (meta.mode === 'file') {\n  t = $('Extract From File').item.json.data ?? '';\n} else if (meta.mode === 'article') {\n  t = $('Extract Article Text').item.json.text ?? '';\n} else if (meta.mode === 'photo') {\n  t = readVision('Read Screenshot Text');\n  if (t) { visionSource = 'openai'; }\n  if (!t) {\n    t = readVision('Read Screenshot (Claude)');\n    if (t) { visionSource = 'claude'; }\n  }\n} else {\n  let captions = '';\n  try { const c = $('YouTube Captions').item.json.content; captions = typeof c === 'string' ? c : ''; } catch (e) { captions = ''; }\n  let local = '';\n  try { local = String($('Local Whisper').item.json.text || ''); } catch (e) { local = ''; }\n  if (captions.trim().length >= 200) { t = captions; transcriber = 'youtube-captions'; }\n  else if (local.trim().length >= 20) { t = local; transcriber = 'local'; }\n  else { t = $('Transcribe Audio').item.json.text ?? ''; transcriber = 'openai'; }\n}\nif (typeof t !== 'string') { t = String(t ?? ''); }\n\nfunction rtfToText(s) {\n  if (!/^\\s*\\{\\\\rtf/.test(s)) return s;\n  let x = s;\n  for (let i = 0; i < 6; i++) {\n    x = x.replace(/\\{\\\\(?:\\*|fonttbl|colortbl|stylesheet|info|pgdsctbl|listtable|rsidtbl|generator|expandedcolortbl)[^{}]*\\}/g, '');\n  }\n  x = x.replace(/\\\\u(-?\\d+)\\s?\\??/g, (m, n) => {\n    let c = parseInt(n, 10);\n    if (c < 0) c += 65536;\n    return String.fromCharCode(c);\n  });\n  x = x.replace(/\\\\'([0-9a-fA-F]{2})/g, (m, h) => String.fromCharCode(parseInt(h, 16)));\n  x = x.replace(/\\\\(?:par|line)\\b/g, '\\n');\n  x = x.replace(/\\\\tab\\b/g, ' ');\n  x = x.replace(/\\\\[a-zA-Z]+-?\\d*\\s?/g, '');\n  x = x.replace(/[{}]/g, '');\n  x = x.replace(/^[^\\n]*?(?:Helvetica|Times|Arial|Menlo|Courier|\\.AppleSystem)[^\\n]*$/gm, '');\n  return x;\n}\nt = rtfToText(t);\n\nconst isNoise = (line) => {\n  const s = line.trim();\n  if (!s) return false;\n  if (/^WEBVTT/i.test(s)) return true;\n  if (s.indexOf('-->') !== -1 && /\\d{1,2}:\\d{2}/.test(s)) return true;\n  if (/^\\d{1,5}$/.test(s)) return true;\n  if (/^\\d{1,2}:\\d{2}(:\\d{2})?([.,]\\d{1,3})?$/.test(s)) return true;\n  if (/^\\d+\\s*(hours?|minutes?|seconds?)(,\\s*\\d+\\s*(minutes?|seconds?))*$/i.test(s)) return true;\n  return false;\n};\nt = t.split('\\n').filter((l) => !isNoise(l)).join('\\n').replace(/[ \\t]+\\n/g, '\\n').replace(/\\n{3,}/g, '\\n\\n').trim();\n\nconst usable = t.length >= 200;\n\nlet key = (meta.url || '').trim().toLowerCase();\nif (!key) {\n  const norm = t.replace(/\\s+/g, ' ').trim();\n  let h = 5381;\n  for (let i = 0; i < norm.length; i++) { h = ((h * 33) ^ norm.charCodeAt(i)) >>> 0; }\n  key = 'txt_' + h.toString(16) + '_' + norm.length;\n}\nreturn { json: { transcript: t, dedupeKey: key, usable, charCount: t.length, visionSource, transcriber } };"
+      },
+      "id": "f354c779-2d9e-4b0f-9fc4-f54cd8cdf55f",
+      "name": "Prepare Transcript",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3360,
+        288
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "text",
+        "options": {}
+      },
+      "id": "9e250adc-5daf-44f1-b867-5608ee9b9736",
+      "name": "Extract From File",
+      "type": "n8n-nodes-base.extractFromFile",
+      "typeVersion": 1.1,
+      "position": [
+        896,
+        448
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "YOUR_DATA_TABLE_ID"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "dedupe_key",
+              "keyValue": "={{ $('Prepare Transcript').item.json.dedupeKey }}"
+            }
+          ]
+        },
+        "limit": 1
+      },
+      "id": "ed987b03-10d7-4045-8d80-73334281c8f1",
+      "name": "Check Already Saved",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        3808,
+        192
+      ],
+      "alwaysOutputData": true,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "seen",
+              "leftValue": "={{ $json.note_url }}",
+              "operator": {
+                "operation": "notEmpty",
+                "singleValue": true,
+                "type": "string"
+              },
+              "rightValue": ""
+            }
+          ],
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          }
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "id": "b913d2cc-19e1-48b3-a59c-8ff75bd1c566",
+      "name": "Already In Vault?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        4032,
+        192
+      ]
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $('Parse and Validate Link').item.json.chatId }}",
+        "text": "={{ (s => { const e = String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); let h = e.replace(/\\*\\*([^*\\n]+?)\\*\\*/g, '<b>$1</b>').replace(/`([^`\\n]+)`/g, (m, c) => '<code>' + c.replace(/<\\/?b>/g, '') + '</code>').replace(/^#{1,6}[ \\t]+(.+)$/gm, (m, t) => '<b>' + t.replace(/<\\/?b>/g, '') + '</b>'); const st = []; let ok = true; for (const t of h.match(/<\\/?(?:b|code)>/g) || []) { if (t[1] !== '/') { st.push(t); } else if (st.pop() !== t.replace('/', '')) { ok = false; break; } } return (ok && st.length === 0) ? h : e; })(`${$('Parse and Validate Link').first().json.source ? 'From ' + $('Parse and Validate Link').first().json.source + ': ' : ''}Already in your vault, so I skipped it.\n\n${$('Check Already Saved').item.json.title}\n${$('Check Already Saved').item.json.note_url}`) }}",
+        "additionalFields": {
+          "appendAttribution": false,
+          "disable_web_page_preview": true,
+          "parse_mode": "HTML"
+        }
+      },
+      "id": "5df47b6d-19c7-4dd7-8e7a-8746f6d409a9",
+      "name": "Send Duplicate Notice",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        4320,
+        288
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "credentials": {
+        "telegramApi": {
+          "id": "",
+          "name": "Learning Bot"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "dataTableId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "YOUR_DATA_TABLE_ID"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "schema": [
+            {
+              "canBeUsedToMatch": true,
+              "defaultMatch": false,
+              "display": true,
+              "displayName": "dedupe_key",
+              "id": "dedupe_key",
+              "required": false,
+              "type": "string"
+            },
+            {
+              "canBeUsedToMatch": true,
+              "defaultMatch": false,
+              "display": true,
+              "displayName": "note_path",
+              "id": "note_path",
+              "required": false,
+              "type": "string"
+            },
+            {
+              "canBeUsedToMatch": true,
+              "defaultMatch": false,
+              "display": true,
+              "displayName": "note_url",
+              "id": "note_url",
+              "required": false,
+              "type": "string"
+            },
+            {
+              "canBeUsedToMatch": true,
+              "defaultMatch": false,
+              "display": true,
+              "displayName": "title",
+              "id": "title",
+              "required": false,
+              "type": "string"
+            }
+          ],
+          "value": {
+            "dedupe_key": "={{ $('Prepare Transcript').item.json.dedupeKey }}",
+            "note_path": "={{ $('Resolve Note Path').item.json.path }}",
+            "note_url": "={{ $('Commit to Vault').item.json.content.html_url }}",
+            "title": "={{ $('Build Vault Markdown').item.json.title }}"
+          }
+        },
+        "options": {}
+      },
+      "id": "0ed68c09-9d46-4fdf-a1c0-ae2217ca2645",
+      "name": "Record In Vault Index",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        5952,
+        288
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "resource": "file",
+        "fileId": "={{ $('Parse and Validate Link').item.json.fileId }}",
+        "additionalFields": {}
+      },
+      "id": "54548f48-8123-43e6-ac8d-d297dac95eb3",
+      "name": "Download Telegram File",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        672,
+        448
+      ],
+      "retryOnFail": true,
+      "maxTries": 4,
+      "waitBetweenTries": 3000,
+      "credentials": {
+        "telegramApi": {
+          "id": "",
+          "name": "Learning Bot"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $('Parse and Validate Link').item.json.chatId }}",
+        "text": "Got the link. Reading the article and writing it up now.",
+        "additionalFields": {
+          "appendAttribution": false,
+          "disable_web_page_preview": true
+        }
+      },
+      "id": "469f14f6-7a98-436a-a84a-78e631b984cd",
+      "name": "Acknowledge Article",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        2688,
+        592
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "credentials": {
+        "telegramApi": {
+          "id": "",
+          "name": "Learning Bot"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "url": "={{ $('Parse and Validate Link').item.json.url }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "User-Agent",
+              "value": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            },
+            {
+              "name": "Accept",
+              "value": "text/html,application/xhtml+xml"
+            }
+          ]
+        },
+        "options": {
+          "redirect": {
+            "redirect": {
+              "maxRedirects": 5
+            }
+          },
+          "response": {
+            "response": {
+              "neverError": true,
+              "responseFormat": "text"
+            }
+          },
+          "timeout": 60000
+        }
+      },
+      "id": "6fd11d4e-7db3-4704-8110-16553cdaae9d",
+      "name": "Fetch Article",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        2912,
+        592
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "let x = String($json.data ?? '');\nconst tm = x.match(/<title[^>]*>([\\s\\S]*?)<\\/title>/i);\nconst pageTitle = tm ? tm[1].replace(/\\s+/g, ' ').trim() : '';\nx = x.replace(/<script[\\s\\S]*?<\\/script>/gi, ' ')\n     .replace(/<style[\\s\\S]*?<\\/style>/gi, ' ')\n     .replace(/<noscript[\\s\\S]*?<\\/noscript>/gi, ' ')\n     .replace(/<svg[\\s\\S]*?<\\/svg>/gi, ' ')\n     .replace(/<nav[\\s\\S]*?<\\/nav>/gi, ' ')\n     .replace(/<header[\\s\\S]*?<\\/header>/gi, ' ')\n     .replace(/<footer[\\s\\S]*?<\\/footer>/gi, ' ')\n     .replace(/<form[\\s\\S]*?<\\/form>/gi, ' ')\n     .replace(/<!--[\\s\\S]*?-->/g, ' ');\nx = x.replace(/<li[^>]*>/gi, '\\n- ');\nx = x.replace(/<(?:br|\\/p|\\/div|\\/li|\\/h[1-6]|\\/tr|\\/section)[^>]*>/gi, '\\n');\nx = x.replace(/<h[1-6][^>]*>/gi, '\\n\\n');\nx = x.replace(/<[^>]+>/g, ' ');\nconst ents = { amp: '&', lt: '<', gt: '>', quot: '\"', apos: \"'\", nbsp: ' ', mdash: '—', ndash: '–', hellip: '…', rsquo: \"'\", lsquo: \"'\", ldquo: '\"', rdquo: '\"' };\nx = x.replace(/&([a-zA-Z]+);/g, (m, n) => (ents[n] !== undefined ? ents[n] : m));\nx = x.replace(/&#(\\d+);/g, (m, n) => String.fromCharCode(parseInt(n, 10)));\nx = x.replace(/&#x([0-9a-fA-F]+);/g, (m, n) => String.fromCharCode(parseInt(n, 16)));\nx = x.replace(/[ \\t ]+/g, ' ').replace(/ ?\\n ?/g, '\\n').replace(/\\n{3,}/g, '\\n\\n').trim();\nif (x.length > 120000) { x = x.slice(0, 120000); }\nreturn { json: { text: x, pageTitle } };"
+      },
+      "id": "66338ad0-0581-4526-b7e5-d2c2b4f56bc3",
+      "name": "Extract Article Text",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3136,
+        592
+      ]
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $('Parse and Validate Link').item.json.chatId }}",
+        "text": "={{ $('Pick Album Leader').item.json.count > 1 ? 'Got ' + $('Pick Album Leader').item.json.count + ' screenshots. Treating them as one post and reading the text off them now.' : 'Got the screenshot. Reading the text off it now.' }}",
+        "additionalFields": {
+          "appendAttribution": false
+        }
+      },
+      "id": "42374cdf-1a72-459c-aa25-157ddc138b5d",
+      "name": "Acknowledge Screenshot",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        1568,
+        832
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "credentials": {
+        "telegramApi": {
+          "id": "",
+          "name": "Learning Bot"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "resource": "file",
+        "fileId": "={{ $('Split Screenshot Files').item.json.fileId }}",
+        "additionalFields": {}
+      },
+      "id": "68299547-8e39-4cf9-94ce-6a4776407767",
+      "name": "Download Telegram Photo",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        2016,
+        832
+      ],
+      "retryOnFail": true,
+      "maxTries": 4,
+      "waitBetweenTries": 3000,
+      "credentials": {
+        "telegramApi": {
+          "id": "",
+          "name": "Learning Bot"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "resource": "image",
+        "operation": "analyze",
+        "modelId": {
+          "__rl": true,
+          "cachedResultName": "gpt-4o",
+          "mode": "list",
+          "value": "gpt-4o"
+        },
+        "text": "These are one or more screenshots of ONE social post, in the order they were sent (usually scrolling down through the post and then its comments). Transcribe ALL text visible across all of them, verbatim, in reading order, as one continuous text. Where consecutive screenshots overlap, write the overlapping text only once. Include the author name or handle, the timestamp, the full post body, any link preview text, and every comment with its author. Preserve line breaks. Do not summarise, do not translate, do not add commentary of your own. If no readable text is present in any of them, reply with exactly: NO_TEXT_FOUND",
+        "inputType": "base64",
+        "binaryPropertyName": "={{ $('Combine Screenshots').item.json.photoFields }}",
+        "options": {
+          "detail": "high",
+          "maxTokens": 8000
+        }
+      },
+      "id": "73a83504-d0ca-440b-9c99-d7dd7ead9734",
+      "name": "Read Screenshot Text",
+      "type": "@n8n/n8n-nodes-langchain.openAi",
+      "typeVersion": 2.3,
+      "position": [
+        2464,
+        832
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000,
+      "credentials": {
+        "openAiApi": {
+          "id": "",
+          "name": "OpenAI"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "resource": "file",
+        "operation": "get",
+        "owner": {
+          "__rl": true,
+          "mode": "name",
+          "value": "YOUR_GITHUB_USER"
+        },
+        "repository": {
+          "__rl": true,
+          "mode": "name",
+          "value": "YOUR_NOTES_REPO"
+        },
+        "filePath": "learning/INDEX.md",
+        "asBinaryProperty": false,
+        "additionalParameters": {}
+      },
+      "id": "abeedc7b-5a0e-4721-85eb-61ad6951760d",
+      "name": "Get Vault Index",
+      "type": "n8n-nodes-base.github",
+      "typeVersion": 1.1,
+      "position": [
+        6176,
+        288
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "alwaysOutputData": true,
+      "credentials": {
+        "githubApi": {
+          "id": "",
+          "name": "GitHub (notes repo)"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const nl = String.fromCharCode(10);\nconst b = $('Build Vault Markdown').item.json;\nconst resolved = $('Resolve Note Path').item.json || {};\nconst slugName = resolved.slugName || b.slugName;\nconst got = $('Get Vault Index').item.json || {};\nlet current = '';\ntry {\n  if (got.content) { current = Buffer.from(String(got.content).replace(/\\s/g, ''), 'base64').toString('utf8'); }\n} catch (e) { current = ''; }\nconst desc = (b.oneLine && b.oneLine.length > 10) ? b.oneLine : b.title;\nconst line = '- [[' + slugName + ']] — ' + desc + ' `' + b.noteType + '`' + (b.tags ? ' ' + b.tags : '');\nif (!current.trim() || current.indexOf('## All notes') === -1) {\n  return { json: { indexContent: '', line, skipped: true, sha: '', indexB64: '' } };\n}\nlet out = current.replace(/\\s*$/, '');\nif (out.indexOf('[[' + slugName + ']]') === -1) { out = out + nl + line; }\nout = out + nl;\nreturn { json: { indexContent: out, line, skipped: false, sha: String(got.sha || ''), indexB64: Buffer.from(out, 'utf8').toString('base64') } };"
+      },
+      "id": "bd0bfdcf-ddd6-466e-bfcd-dd73125f365a",
+      "name": "Append Index Entry",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        6400,
+        160
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "has-text",
+              "leftValue": "={{ $('Prepare Transcript').item.json.usable }}",
+              "operator": {
+                "operation": "true",
+                "singleValue": true,
+                "type": "boolean"
+              },
+              "rightValue": ""
+            }
+          ],
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          }
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "id": "a4f8f340-b8a1-4eb3-9f70-9e9f622c316f",
+      "name": "Transcript Usable?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        3584,
+        288
+      ]
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $('Parse and Validate Link').item.json.chatId }}",
+        "text": "={{ (s => { const e = String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); let h = e.replace(/\\*\\*([^*\\n]+?)\\*\\*/g, '<b>$1</b>').replace(/`([^`\\n]+)`/g, (m, c) => '<code>' + c.replace(/<\\/?b>/g, '') + '</code>').replace(/^#{1,6}[ \\t]+(.+)$/gm, (m, t) => '<b>' + t.replace(/<\\/?b>/g, '') + '</b>'); const st = []; let ok = true; for (const t of h.match(/<\\/?(?:b|code)>/g) || []) { if (t[1] !== '/') { st.push(t); } else if (st.pop() !== t.replace('/', '')) { ok = false; break; } } return (ok && st.length === 0) ? h : e; })(`${$('Parse and Validate Link').first().json.source ? 'From ' + $('Parse and Validate Link').first().json.source + ': ' : ''}${(() => { const m = $('Parse and Validate Link').item.json.mode; const n = $('Prepare Transcript').item.json.charCount; if (m === 'photo') { return n === 0 ? 'I could not read any text off that screenshot. I tried both GPT and Claude on it and neither returned anything, so I did not save it. Try a tighter crop, a larger screenshot, or send the post text as a paste instead.' : 'I only read ' + n + ' characters off that screenshot — too little to write notes from, so I did not save anything. Try a sharper crop, or paste the text instead.'; } if (m === 'article') { return n === 0 ? 'I reached that page but got no readable text back, so I did not save anything. It is probably behind a login or rendered by JavaScript. Copy the article text and paste it here instead.' : 'I only got ' + n + ' characters of readable text from that page — too little to write notes from, so I did not save anything. Copy the article text and paste it here instead.'; } if (m === 'link') { return 'The transcript came back empty or too short (' + n + ' characters), so I did not save anything. The video may have no speech, or the audio pull failed.'; } return 'That came through with only ' + n + ' characters, which is too little to write notes from, so I did not save anything.'; })()}`) }}",
+        "additionalFields": {
+          "appendAttribution": false,
+          "disable_web_page_preview": true,
+          "parse_mode": "HTML"
+        }
+      },
+      "id": "b9ca96e8-c4a3-4afa-acd2-1cebabbc3276",
+      "name": "Send Empty Notice",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        3808,
+        384
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "credentials": {
+        "telegramApi": {
+          "id": "",
+          "name": "Learning Bot"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $('Parse and Validate Link').item.json.chatId }}",
+        "text": "={{ (s => { const e = String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); let h = e.replace(/\\*\\*([^*\\n]+?)\\*\\*/g, '<b>$1</b>').replace(/`([^`\\n]+)`/g, (m, c) => '<code>' + c.replace(/<\\/?b>/g, '') + '</code>').replace(/^#{1,6}[ \\t]+(.+)$/gm, (m, t) => '<b>' + t.replace(/<\\/?b>/g, '') + '</b>'); const st = []; let ok = true; for (const t of h.match(/<\\/?(?:b|code)>/g) || []) { if (t[1] !== '/') { st.push(t); } else if (st.pop() !== t.replace('/', '')) { ok = false; break; } } return (ok && st.length === 0) ? h : e; })(`${$('Parse and Validate Link').first().json.source ? 'From ' + $('Parse and Validate Link').first().json.source + ': ' : ''}I wrote the notes but could not save them to the vault.\n\nTitle: ${$('Build Vault Markdown').item.json.title}\nPath: ${$('Resolve Note Path').item.json.path}\nError: ${String($json.error?.message || $json.error || 'unknown').slice(0, 600)}\n\nNothing was indexed. If this says \"sha wasn't supplied\", a note with that exact filename already exists for today.`) }}",
+        "additionalFields": {
+          "appendAttribution": false,
+          "disable_web_page_preview": true,
+          "parse_mode": "HTML"
+        }
+      },
+      "id": "86858351-73bb-40cc-8fe9-2c3c1b8314df",
+      "name": "Send Save Failed",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        5728,
+        96
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "credentials": {
+        "telegramApi": {
+          "id": "",
+          "name": "Learning Bot"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "openai-got-text",
+              "leftValue": "={{ (() => { const r = $('Read Screenshot Text').item.json; const a = Array.isArray(r) ? r : [r]; let t = ''; for (const x of a) { if (typeof x === 'string') { t += x; } else if (x && Array.isArray(x.content)) { t += x.content.map((c) => (c && c.text) ? c.text : '').join(''); } else if (x && typeof x.content === 'string') { t += x.content; } else if (x && typeof x.text === 'string') { t += x.text; } } t = t.split('```').join('').trim(); return t.length > 0 && !/^NO_TEXT_FOUND$/i.test(t); })() }}",
+              "operator": {
+                "operation": "true",
+                "singleValue": true,
+                "type": "boolean"
+              },
+              "rightValue": ""
+            }
+          ],
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          }
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "id": "b25c0af3-4534-4a46-93d2-20ba2b9591c2",
+      "name": "Vision Found Text?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        2688,
+        832
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const out = { json: $json };\ntry { out.binary = $('Combine Screenshots').item.binary; } catch (e) { try { out.binary = $input.item.binary; } catch (e2) {} }\nreturn out;"
+      },
+      "id": "0023c0a5-9979-4333-910d-c2ef36aa008b",
+      "name": "Restore Image Binary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2912,
+        880
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "image",
+        "modelId": {
+          "__rl": true,
+          "cachedResultName": "claude-sonnet-5-5",
+          "mode": "list",
+          "value": "claude-sonnet-5-5"
+        },
+        "text": "These are one or more screenshots of ONE social post, in the order they were sent (usually scrolling down through the post and then its comments). Transcribe ALL text visible across all of them, verbatim, in reading order, as one continuous text. Where consecutive screenshots overlap, write the overlapping text only once. Include the author name or handle, the timestamp, the full post body, any link preview text, and every comment with its author. Preserve line breaks. Do not summarise, do not translate, do not add commentary of your own. If no readable text is present in any of them, reply with exactly: NO_TEXT_FOUND",
+        "inputType": "binary",
+        "binaryPropertyName": "={{ $('Combine Screenshots').item.json.photoFields }}",
+        "options": {
+          "maxTokens": 8000
+        }
+      },
+      "id": "a38573ff-55f9-42aa-9a79-cf257e29e185",
+      "name": "Read Screenshot (Claude)",
+      "type": "@n8n/n8n-nodes-langchain.anthropic",
+      "typeVersion": 1,
+      "position": [
+        3136,
+        880
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000,
+      "credentials": {
+        "anthropicApi": {
+          "id": "",
+          "name": "Anthropic account"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "is-failure",
+              "leftValue": "={{ $('Build Vault Markdown').item.json.isFailure }}",
+              "operator": {
+                "operation": "true",
+                "singleValue": true,
+                "type": "boolean"
+              },
+              "rightValue": ""
+            }
+          ],
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          }
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "id": "e8e83746-e912-447a-9424-baf50baf9be0",
+      "name": "Extraction Failed?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        4832,
+        96
+      ]
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $('Parse and Validate Link').item.json.chatId }}",
+        "text": "={{ (s => { const e = String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); let h = e.replace(/\\*\\*([^*\\n]+?)\\*\\*/g, '<b>$1</b>').replace(/`([^`\\n]+)`/g, (m, c) => '<code>' + c.replace(/<\\/?b>/g, '') + '</code>').replace(/^#{1,6}[ \\t]+(.+)$/gm, (m, t) => '<b>' + t.replace(/<\\/?b>/g, '') + '</b>'); const st = []; let ok = true; for (const t of h.match(/<\\/?(?:b|code)>/g) || []) { if (t[1] !== '/') { st.push(t); } else if (st.pop() !== t.replace('/', '')) { ok = false; break; } } return (ok && st.length === 0) ? h : e; })(`${$('Parse and Validate Link').first().json.source ? 'From ' + $('Parse and Validate Link').first().json.source + ': ' : ''}Nothing usable came out of that source, so I did not save a note.\n\n${$('Build Vault Markdown').item.json.reason}`) }}",
+        "additionalFields": {
+          "appendAttribution": false,
+          "disable_web_page_preview": true,
+          "parse_mode": "HTML"
+        }
+      },
+      "id": "9239dfa1-2a31-4f83-8e9b-9cb01ed1fac9",
+      "name": "Send Not Saved",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        5056,
+        0
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "credentials": {
+        "telegramApi": {
+          "id": "",
+          "name": "Learning Bot"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "resource": "file",
+        "operation": "get",
+        "owner": {
+          "__rl": true,
+          "mode": "name",
+          "value": "YOUR_GITHUB_USER"
+        },
+        "repository": {
+          "__rl": true,
+          "mode": "name",
+          "value": "YOUR_NOTES_REPO"
+        },
+        "filePath": "={{ $('Build Vault Markdown').item.json.path }}",
+        "asBinaryProperty": false,
+        "additionalParameters": {}
+      },
+      "id": "5c45ea34-e694-4aa6-a881-812cc17b1df0",
+      "name": "Check Path Free",
+      "type": "n8n-nodes-base.github",
+      "typeVersion": 1.1,
+      "position": [
+        5056,
+        192
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "alwaysOutputData": true,
+      "credentials": {
+        "githubApi": {
+          "id": "",
+          "name": "GitHub (notes repo)"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const b = $('Build Vault Markdown').item.json;\nconst got = $json || {};\nlet exists = false;\ntry { exists = !!(got.content && String(got.content).trim().length > 0); } catch (e) { exists = false; }\nlet slugName = b.slugName;\nlet path = b.path;\nif (exists) {\n  const key = String($('Prepare Transcript').item.json.dedupeKey || b.slugName);\n  let h = 5381;\n  for (let i = 0; i < key.length; i++) { h = ((h * 33) ^ key.charCodeAt(i)) >>> 0; }\n  const suffix = h.toString(16).slice(0, 4);\n  slugName = b.slugName + '-' + suffix;\n  path = 'learning/notes/' + slugName + '.md';\n}\nreturn { json: { path, slugName, collided: exists } };"
+      },
+      "id": "d3660b8b-7779-49d4-b79d-ad2b0e75ba8e",
+      "name": "Resolve Note Path",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        5280,
+        192
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "index-nonempty",
+              "leftValue": "={{ $('Append Index Entry').item.json.indexContent }}",
+              "operator": {
+                "operation": "notEmpty",
+                "singleValue": true,
+                "type": "string"
+              },
+              "rightValue": ""
+            }
+          ],
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          }
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "id": "9cb7435f-5329-412d-80c9-e352fd4f5b83",
+      "name": "Index Content Ready?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        6624,
+        160
+      ]
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $('Parse and Validate Link').item.json.chatId }}",
+        "text": "={{ (s => { const e = String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); let h = e.replace(/\\*\\*([^*\\n]+?)\\*\\*/g, '<b>$1</b>').replace(/`([^`\\n]+)`/g, (m, c) => '<code>' + c.replace(/<\\/?b>/g, '') + '</code>').replace(/^#{1,6}[ \\t]+(.+)$/gm, (m, t) => '<b>' + t.replace(/<\\/?b>/g, '') + '</b>'); const st = []; let ok = true; for (const t of h.match(/<\\/?(?:b|code)>/g) || []) { if (t[1] !== '/') { st.push(t); } else if (st.pop() !== t.replace('/', '')) { ok = false; break; } } return (ok && st.length === 0) ? h : e; })(`${$('Parse and Validate Link').first().json.source ? 'From ' + $('Parse and Validate Link').first().json.source + ': ' : ''}The note saved fine, but I could not update learning/INDEX.md (could not read it, or it kept changing under another save after 5 tries). Add this line by hand under '## All notes':\n\n${$('Append Index Entry').item.json.line}`) }}",
+        "additionalFields": {
+          "appendAttribution": false,
+          "disable_web_page_preview": true,
+          "parse_mode": "HTML"
+        }
+      },
+      "id": "87e73e8b-d1d4-4af3-b662-842bc9962df1",
+      "name": "Send Index Warning",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        7296,
+        432
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "credentials": {
+        "telegramApi": {
+          "id": "",
+          "name": "Learning Bot"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "method": "PUT",
+        "url": "https://api.github.com/repos/YOUR_GITHUB_USER/YOUR_NOTES_REPO/contents/learning/INDEX.md",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "githubApi",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Accept",
+              "value": "application/vnd.github+json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ message: 'Index: ' + $('Build Vault Markdown').item.json.title, content: $('Append Index Entry').item.json.indexB64, sha: $('Append Index Entry').item.json.sha }) }}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "ca92336e-a66c-4954-bd18-984c95c29a31",
+      "name": "Commit Vault Index",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        6848,
+        96
+      ],
+      "retryOnFail": false,
+      "credentials": {
+        "githubApi": {
+          "id": "",
+          "name": "GitHub (notes repo)"
+        }
+      },
+      "onError": "continueErrorOutput",
+      "notes": "PUT with the sha that Get Vault Index read. If another save changed INDEX.md in between, GitHub answers 409 and nothing is overwritten; the error output loops back to re-read and re-append."
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "retries-left",
+              "leftValue": "={{ $runIndex < 4 }}",
+              "operator": {
+                "operation": "true",
+                "singleValue": true,
+                "type": "boolean"
+              },
+              "rightValue": ""
+            }
+          ],
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          }
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "id": "d86d5221-85ca-4590-af23-0cf61b43562a",
+      "name": "Index Retry Left?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        7072,
+        96
+      ]
+    },
+    {
+      "parameters": {
+        "amount": "={{ 2 + Math.floor(Math.random() * 4) }}"
+      },
+      "id": "38c27ef9-49ce-4a29-9d73-24800f90adb2",
+      "name": "Wait Before Index Retry",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        7296,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "dataTableId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "YOUR_DATA_TABLE_ID"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "schema": [
+            {
+              "canBeUsedToMatch": true,
+              "defaultMatch": false,
+              "display": true,
+              "displayName": "album_key",
+              "id": "album_key",
+              "required": false,
+              "type": "string"
+            },
+            {
+              "canBeUsedToMatch": true,
+              "defaultMatch": false,
+              "display": true,
+              "displayName": "message_id",
+              "id": "message_id",
+              "required": false,
+              "type": "number"
+            },
+            {
+              "canBeUsedToMatch": true,
+              "defaultMatch": false,
+              "display": true,
+              "displayName": "file_id",
+              "id": "file_id",
+              "required": false,
+              "type": "string"
+            },
+            {
+              "canBeUsedToMatch": true,
+              "defaultMatch": false,
+              "display": true,
+              "displayName": "chat_id",
+              "id": "chat_id",
+              "required": false,
+              "type": "string"
+            }
+          ],
+          "value": {
+            "album_key": "={{ $('Receive Telegram Message').item.json.message.media_group_id ? 'mg_' + $('Receive Telegram Message').item.json.message.media_group_id : 'single_' + $('Receive Telegram Message').item.json.message.chat.id + '_' + $('Receive Telegram Message').item.json.message.message_id }}",
+            "chat_id": "={{ String($('Parse and Validate Link').item.json.chatId) }}",
+            "file_id": "={{ $('Parse and Validate Link').item.json.photoId }}",
+            "message_id": "={{ $('Receive Telegram Message').item.json.message.message_id }}"
+          }
+        },
+        "options": {}
+      },
+      "id": "d41f95f2-fe56-4e02-891e-8b9d5921e0d2",
+      "name": "Record Screenshot Part",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        672,
+        832
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1000,
+      "onError": "continueRegularOutput",
+      "notes": "One row per photo. album_key = Telegram media_group_id, or a per-message key for a single photo."
+    },
+    {
+      "parameters": {
+        "amount": "={{ $('Receive Telegram Message').item.json.message.media_group_id ? 10 : 1 }}"
+      },
+      "id": "7ac2e41d-7eb0-4374-acbf-b3224c27a349",
+      "name": "Wait For Album Parts",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        896,
+        832
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "YOUR_DATA_TABLE_ID"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "album_key",
+              "keyValue": "={{ $('Receive Telegram Message').item.json.message.media_group_id ? 'mg_' + $('Receive Telegram Message').item.json.message.media_group_id : 'single_' + $('Receive Telegram Message').item.json.message.chat.id + '_' + $('Receive Telegram Message').item.json.message.message_id }}"
+            }
+          ]
+        },
+        "returnAll": true
+      },
+      "id": "a76889c2-00a8-4692-b4ac-bb56cc069499",
+      "name": "Get Album Parts",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1120,
+        832
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1000,
+      "alwaysOutputData": true,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const msg = $('Receive Telegram Message').first().json.message || {};\nconst myId = Number(msg.message_id);\nconst own = $('Parse and Validate Link').first().json.photoId;\nconst byMsg = new Map();\nfor (const it of $input.all()) {\n  const r = it.json || {};\n  if (!r.file_id) continue;\n  const id = Number(r.message_id);\n  if (!byMsg.has(id)) byMsg.set(id, r.file_id);\n}\nif (!byMsg.has(myId) && own) byMsg.set(myId, own);\nconst ids = [...byMsg.keys()].sort((a, b) => a - b);\nif (!ids.length || ids[0] !== myId) return [];\nconst fileIds = ids.slice(0, 10).map((id) => byMsg.get(id));\nreturn [{ json: { fileIds, count: fileIds.length, messageIds: ids.slice(0, 10) }, pairedItem: { item: 0 } }];"
+      },
+      "id": "d47eb73b-3fd9-4841-b970-d563bdaa210e",
+      "name": "Pick Album Leader",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1344,
+        832
+      ],
+      "notes": "Every photo of an album runs this. Only the run holding the lowest message_id continues; the others stop here with no output and no message."
+    },
+    {
+      "parameters": {
+        "jsCode": "const ids = $('Pick Album Leader').first().json.fileIds || [];\nreturn ids.map((f, i) => ({ json: { fileId: f, order: i + 1 }, pairedItem: { item: 0 } }));"
+      },
+      "id": "2ef57407-110c-4fc3-989c-2013716621f5",
+      "name": "Split Screenshot Files",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1792,
+        832
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const binary = {};\nconst fields = [];\nfor (const it of $input.all()) {\n  const b = it.binary && it.binary.data;\n  if (!b) continue;\n  const key = fields.length === 0 ? 'data' : 'data_' + (fields.length + 1);\n  binary[key] = b;\n  fields.push(key);\n}\nreturn [{ json: { photoFields: fields.join(',') || 'data', count: fields.length }, binary, pairedItem: { item: 0 } }];"
+      },
+      "id": "629361c4-498f-4084-8705-4dd57205af78",
+      "name": "Combine Screenshots",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2240,
+        832
+      ],
+      "notes": "Puts every downloaded photo on one item as data, data_2, data_3... in send order, so one vision call reads them all."
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $('Parse and Validate Link').first().json.chatId }}",
+        "text": "={{ (s => { const e = String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); let h = e.replace(/\\*\\*([^*\\n]+?)\\*\\*/g, '<b>$1</b>').replace(/`([^`\\n]+)`/g, (m, c) => '<code>' + c.replace(/<\\/?b>/g, '') + '</code>').replace(/^#{1,6}[ \\t]+(.+)$/gm, (m, t) => '<b>' + t.replace(/<\\/?b>/g, '') + '</b>'); const st = []; let ok = true; for (const t of h.match(/<\\/?(?:b|code)>/g) || []) { if (t[1] !== '/') { st.push(t); } else if (st.pop() !== t.replace('/', '')) { ok = false; break; } } return (ok && st.length === 0) ? h : e; })(`${$('Parse and Validate Link').first().json.source ? 'From ' + $('Parse and Validate Link').first().json.source + ': ' : ''}${$('Parse and Validate Link').first().json.platform === 'youtube' ? 'I couldn\\'t get this YouTube video. It has no usable captions, and YouTube blocked the download from my server, so nothing was saved.\\n\\nWorkaround: open the video, tap ...more then Show transcript, copy the text and send it here together with the link.' : 'I couldn\\'t download this video, so nothing was saved. It may be private, removed, or a Facebook post rather than a video.\\n\\nIf it plays for you, try again in a few minutes, or paste the text here instead.'}`) }}",
+        "additionalFields": {
+          "appendAttribution": false,
+          "parse_mode": "HTML"
+        }
+      },
+      "id": "4927f4bb-9fdd-4bba-9cf3-4680f193dfdf",
+      "name": "Notify Download Failure",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        2464,
+        -48
+      ],
+      "credentials": {
+        "telegramApi": {
+          "id": "",
+          "name": "Learning Bot"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://learning-whisper:9000/asr?task=transcribe&output=json&encode=true",
+        "sendBody": true,
+        "contentType": "multipart-form-data",
+        "bodyParameters": {
+          "parameters": [
+            {
+              "parameterType": "formBinaryData",
+              "name": "audio_file",
+              "inputDataFieldName": "data"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 900000
+        }
+      },
+      "id": "860bbd65-977d-41bd-abef-c4d0b2a49888",
+      "name": "Local Whisper",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        2464,
+        -240
+      ],
+      "retryOnFail": false,
+      "onError": "continueErrorOutput",
+      "notes": "Self-hosted faster-whisper 'small' on the VPS (Docker project learning-whisper). Free. Failures and empty results fall back to OpenAI."
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "local-text",
+              "leftValue": "={{ String($('Local Whisper').item.json.text || '').trim().length >= 20 }}",
+              "operator": {
+                "operation": "true",
+                "singleValue": true,
+                "type": "boolean"
+              },
+              "rightValue": ""
+            }
+          ],
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          }
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "id": "e93fe1f2-f730-4824-937f-42ef307b099b",
+      "name": "Local Text OK?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        2688,
+        -288
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "return { json: {}, binary: $('Fetch Audio').item.binary };"
+      },
+      "id": "839630d8-27f9-46b7-bd47-46ca9d2ead75",
+      "name": "Restore Audio Binary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2912,
+        -368
+      ],
+      "notes": "Local Whisper's output has no audio attached; put the downloaded audio back so the OpenAI fallback can read it."
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "is-yt",
+              "leftValue": "={{ $('Parse and Validate Link').item.json.platform }}",
+              "operator": {
+                "operation": "equals",
+                "type": "string"
+              },
+              "rightValue": "youtube"
+            }
+          ],
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          }
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "id": "e1625065-b305-4485-a670-eca18aded8b3",
+      "name": "Is YouTube?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        1568,
+        -192
+      ]
+    },
+    {
+      "parameters": {
+        "url": "https://api.supadata.ai/v1/transcript",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "url",
+              "value": "={{ $('Parse and Validate Link').item.json.url }}"
+            },
+            {
+              "name": "mode",
+              "value": "native"
+            },
+            {
+              "name": "text",
+              "value": "true"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "id": "c48e2b06-da6d-4ef9-9b0d-26424cdd3c1b",
+      "name": "YouTube Captions",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        1792,
+        -384
+      ],
+      "retryOnFail": false,
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "",
+          "name": "Supadata"
+        }
+      },
+      "onError": "continueErrorOutput",
+      "notes": "Supadata fetches YouTube's own captions from its IPs (YouTube blocks our VPS). 1 credit per call; free tier 100/month. Any failure falls through to Fetch Audio."
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "cap-ok",
+              "leftValue": "={{ typeof $('YouTube Captions').item.json.content === 'string' && $('YouTube Captions').item.json.content.trim().length >= 200 }}",
+              "operator": {
+                "operation": "true",
+                "singleValue": true,
+                "type": "boolean"
+              },
+              "rightValue": ""
+            }
+          ],
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          }
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "id": "394ab2d7-c412-45f1-b559-472c4bbeb2fd",
+      "name": "Captions OK?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        2016,
+        -464
+      ]
+    },
+    {
+      "id": "f2e3561d-66df-4fdf-baf7-d633a30b0178",
+      "name": "From Other Workflow",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1.3,
+      "position": [
+        0,
+        560
+      ],
+      "parameters": {
+        "inputSource": "workflowInputs",
+        "workflowInputs": {
+          "values": [
+            {
+              "name": "url",
+              "type": "string"
+            },
+            {
+              "name": "source",
+              "type": "string"
+            },
+            {
+              "name": "note",
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "notes": "Second entry point. Callers (e.g. a group-chat watcher) pass url, source (e.g. 'group-chat') and optional note. Only FB video/reel and YouTube links are processed; /share/p/, other links and URLs already in the vault are skipped silently. Replies go to Sel's chat prefixed 'From <source>:'."
+    },
+    {
+      "id": "73c22eff-e7f2-47d9-ac08-5d8f9e3e5890",
+      "name": "Caller Video Link?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        336,
+        520
+      ],
+      "parameters": {
+        "conditions": {
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "has-source",
+              "leftValue": "={{ $('Parse and Validate Link').item.json.source }}",
+              "operator": {
+                "operation": "notEmpty",
+                "singleValue": true,
+                "type": "string"
+              },
+              "rightValue": ""
+            },
+            {
+              "id": "is-link",
+              "leftValue": "={{ $('Parse and Validate Link').item.json.mode }}",
+              "operator": {
+                "operation": "equals",
+                "type": "string"
+              },
+              "rightValue": "link"
+            }
+          ],
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          }
+        },
+        "looseTypeValidation": true
+      }
+    },
+    {
+      "id": "fe537ab9-ef07-4299-ab99-7e8d7a198e42",
+      "name": "Vault Lookup Key",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        540,
+        620
+      ],
+      "parameters": {
+        "jsCode": "// No URL class in the n8n Code sandbox (exec 49008), so parse with a regex.\nconst u = String($('Parse and Validate Link').item.json.url || '');\nconst m = u.match(/^https?:\\/\\/[^\\/?#]+(\\/[^?#]*)?(\\?[^#]*)?/i);\nlet p = m && m[1] ? m[1].replace(/\\/+$/, '').toLowerCase() : '';\nconst v = m && m[2] ? (m[2].match(/[?&]v=([^&#]+)/) || [])[1] : '';\nif (v) { p += '?v=' + v.toLowerCase(); }\nif (!p || p === '/watch') { p = '__no_key__' + Date.now(); }\nreturn { json: { p, exactEnd: '%' + p, slash: '%' + p + '/%', query: '%' + p + '?%', amp: '%' + p + '&%' } };",
+        "language": "javaScript",
+        "mode": "runOnceForEachItem"
+      },
+      "notes": "Host-independent key: path (+ ?v= for YouTube watch links), lowercased, no trailing slash or tracking query. Matches stored dedupe_key values like https://www.facebook.com/share/r/1bua1uxziq/?mibextid=wwxifr."
+    },
+    {
+      "id": "8aac70e7-9507-44ed-be00-84411fb477e3",
+      "name": "Check Vault Early",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        740,
+        620
+      ],
+      "parameters": {
+        "dataTableId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "YOUR_DATA_TABLE_ID"
+        },
+        "filters": {
+          "conditions": [
+            {
+              "condition": "ilike",
+              "keyName": "dedupe_key",
+              "keyValue": "={{ $('Vault Lookup Key').item.json.exactEnd }}"
+            },
+            {
+              "condition": "ilike",
+              "keyName": "dedupe_key",
+              "keyValue": "={{ $('Vault Lookup Key').item.json.slash }}"
+            },
+            {
+              "condition": "ilike",
+              "keyName": "dedupe_key",
+              "keyValue": "={{ $('Vault Lookup Key').item.json.query }}"
+            },
+            {
+              "condition": "ilike",
+              "keyName": "dedupe_key",
+              "keyValue": "={{ $('Vault Lookup Key').item.json.amp }}"
+            }
+          ]
+        },
+        "limit": 1,
+        "matchType": "anyCondition",
+        "operation": "get",
+        "resource": "row",
+        "returnAll": false
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1000,
+      "alwaysOutputData": true
+    },
+    {
+      "id": "e2e3de00-11e5-4717-a767-ab1628c39600",
+      "name": "Not In Vault Yet?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        940,
+        620
+      ],
+      "parameters": {
+        "conditions": {
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "not-saved",
+              "leftValue": "={{ $json.note_url }}",
+              "operator": {
+                "operation": "empty",
+                "singleValue": true,
+                "type": "string"
+              },
+              "rightValue": ""
+            }
+          ],
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          }
+        },
+        "looseTypeValidation": true
+      }
+    },
+    {
+      "id": "9ba5acbd-920b-43e1-b243-a5785138aa9e",
+      "name": "Resume Link Route",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1140,
+        560
+      ],
+      "parameters": {
+        "jsCode": "return { json: $('Parse and Validate Link').item.json };",
+        "language": "javaScript",
+        "mode": "runOnceForEachItem"
+      },
+      "notes": "Puts the parsed link back on the item so Route by Mode (which reads $json.mode) sees it."
+    },
+    {
+      "id": "cf39185d-06ba-4002-a52e-21f3911c2828",
+      "name": "Frames Candidate?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        4100,
+        480
+      ],
+      "parameters": {
+        "conditions": {
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "frames-candidate",
+              "leftValue": "={{ $('Parse and Validate Link').item.json.mode === 'link' && $('Parse and Validate Link').item.json.platform === 'facebook' }}",
+              "operator": {
+                "operation": "true",
+                "singleValue": true,
+                "type": "boolean"
+              },
+              "rightValue": ""
+            }
+          ],
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          }
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "440d744d-4838-4eb8-8422-9c6f6aaebf1d",
+      "name": "Classify Video Type",
+      "type": "@n8n/n8n-nodes-langchain.anthropic",
+      "typeVersion": 1,
+      "position": [
+        4320,
+        480
+      ],
+      "parameters": {
+        "messages": {
+          "values": [
+            {
+              "content": "=Transcript of a short video:\n{{ String($('Prepare Transcript').item.json.transcript || '').slice(0, 4000) }}\n\nDoes this video most likely SHOW things on screen that matter for learning it (software screens, settings, code, workflow canvases, step lists, diagrams or slides) beyond what is said aloud? Answer with exactly one word: SCREEN or TALK."
+            }
+          ]
+        },
+        "modelId": {
+          "__rl": true,
+          "cachedResultName": "claude-haiku-5-5",
+          "mode": "list",
+          "value": "claude-haiku-5-5"
+        },
+        "options": {
+          "maxTokens": 400
+        }
+      },
+      "credentials": {
+        "anthropicApi": {
+          "id": "",
+          "name": "Anthropic account"
+        }
+      },
+      "onError": "continueRegularOutput",
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "a296260f-43d4-4cfd-9da1-d64dc1e99087",
+      "name": "Is Screen Video?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        4540,
+        480
+      ],
+      "parameters": {
+        "conditions": {
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "is-screen-video",
+              "leftValue": "={{ ($json.content || []).filter(c => c && c.type === 'text').map(c => c.text).join(' ').toUpperCase().includes('SCREEN') }}",
+              "operator": {
+                "operation": "true",
+                "singleValue": true,
+                "type": "boolean"
+              },
+              "rightValue": ""
+            }
+          ],
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          }
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "8f55dc0a-a59b-45e4-a9dd-71474fef7b87",
+      "name": "Get Frames",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        4760,
+        480
+      ],
+      "parameters": {
+        "jsonBody": "={{ JSON.stringify({ url: $('Parse and Validate Link').item.json.url, max_frames: 15 }) }}",
+        "method": "POST",
+        "options": {
+          "timeout": 600000
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "url": "http://learning-frames:8080/frames"
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "281cc2c1-6491-4ed7-9d23-ba76ea901b67",
+      "name": "Frames To Binary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        4980,
+        480
+      ],
+      "parameters": {
+        "jsCode": "const frames = Array.isArray($json.frames) ? $json.frames : [];\nconst binary = {};\nconst fields = [];\nconst times = [];\nfor (const f of frames) {\n  if (!f || !f.jpg_b64) continue;\n  const key = fields.length === 0 ? 'data' : 'data_' + (fields.length + 1);\n  binary[key] = { data: f.jpg_b64, mimeType: 'image/jpeg', fileExtension: 'jpg', fileName: 'frame-' + (fields.length + 1) + '.jpg' };\n  fields.push(key);\n  times.push(f.t);\n}\nreturn { json: { frameFields: fields.join(','), frameCount: fields.length, frameTimes: times, frameMethod: $json.method || '', frameError: $json.error ? String($json.error.message || $json.error).slice(0, 300) : '' }, binary };\n",
+        "mode": "runOnceForEachItem"
+      }
+    },
+    {
+      "id": "2e15b364-75c7-493f-baa9-6d1b26ea8135",
+      "name": "Has Frames?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        5200,
+        480
+      ],
+      "parameters": {
+        "conditions": {
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "has-frames",
+              "leftValue": "={{ $json.frameCount }}",
+              "operator": {
+                "operation": "gt",
+                "type": "number"
+              },
+              "rightValue": 0
+            }
+          ],
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          }
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "bf490d5a-3d74-47ee-a67c-e90c312ea1ab",
+      "name": "Read Frames (Claude)",
+      "type": "@n8n/n8n-nodes-langchain.anthropic",
+      "typeVersion": 1,
+      "position": [
+        5420,
+        480
+      ],
+      "parameters": {
+        "binaryPropertyName": "={{ $json.frameFields }}",
+        "inputType": "binary",
+        "modelId": {
+          "__rl": true,
+          "cachedResultName": "claude-sonnet-5-5",
+          "mode": "list",
+          "value": "claude-sonnet-5-5"
+        },
+        "options": {
+          "maxTokens": 3000
+        },
+        "resource": "image",
+        "text": "=These are {{ $json.frameCount }} frames from ONE video, in time order, taken at these points: {{ $json.frameTimes.map(t => Math.floor(t / 60) + ':' + String(Math.floor(t % 60)).padStart(2, '0')).join(', ') }}.\n\nDescribe what is SHOWN on screen that a learner would need: tool and product names, UI screens, settings and field values, code or commands, workflow/node layouts, step lists, diagrams and on-screen text. Write one line per frame, prefixed with its time as [m:ss]. Skip frames that only show a person talking or repeat the previous frame. Transcribe on-screen text exactly and never guess at text you cannot read. Do not summarise the video's argument; report only what is visible. Mask anything that looks like a password, API key or token as [REDACTED]. If no frame shows anything useful beyond a person talking, reply with exactly: NO_USEFUL_CONTENT"
+      },
+      "credentials": {
+        "anthropicApi": {
+          "id": "",
+          "name": "Anthropic account"
+        }
+      },
+      "onError": "continueRegularOutput",
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "f712d97b-832d-48d4-8437-e6398ec143e6",
+      "name": "Attach Frame Notes",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        5640,
+        300
+      ],
+      "parameters": {
+        "jsCode": "// Every path into Structure Learning Note passes here. Frame notes are empty unless the frames branch ran and Claude read them.\nfunction pick(o, depth) {\n  if (o === null || o === undefined || depth > 6) return '';\n  if (typeof o === 'string') return o;\n  if (Array.isArray(o)) return o.map((x) => pick(x, depth + 1)).filter(Boolean).join('\\n');\n  if (typeof o === 'object') {\n    if (typeof o.text === 'string') return o.text;\n    for (const k of ['content', 'output', 'message', 'output_text']) {\n      if (o[k] !== undefined) { const v = pick(o[k], depth + 1); if (v) return v; }\n    }\n  }\n  return '';\n}\nlet frameNotes = '';\nlet frameCount = 0;\nlet frameTimes = [];\ntry { const fb = $('Frames To Binary').item.json; frameCount = fb.frameCount || 0; frameTimes = fb.frameTimes || []; } catch (e) { frameCount = 0; }\nif (frameCount > 0) {\n  try { frameNotes = pick($('Read Frames (Claude)').item.json, 0).trim(); } catch (e) { frameNotes = ''; }\n  if (/^NO_USEFUL_CONTENT$/i.test(frameNotes)) frameNotes = '';\n}\nreturn { json: { frameNotes, frameCount, frameTimes, framesUsed: frameNotes.length > 0 } };\n",
+        "mode": "runOnceForEachItem"
+      }
+    }
+  ],
+  "connections": {
+    "Receive Telegram Message": {
+      "main": [
+        [
+          {
+            "node": "Parse and Validate Link",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Structure Learning Note": {
+      "main": [
+        [
+          {
+            "node": "Build Vault Markdown",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Commit to Vault": {
+      "main": [
+        [
+          {
+            "node": "Send Summary",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Send Save Failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Audio": {
+      "main": [
+        [
+          {
+            "node": "Local Whisper",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Notify Download Failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route by Mode": {
+      "main": [
+        [
+          {
+            "node": "Acknowledge Receipt",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Acknowledge Paste",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Send Usage Help",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Download Telegram File",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Acknowledge Article",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Record Screenshot Part",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Transcribe Audio": {
+      "main": [
+        [
+          {
+            "node": "Prepare Transcript",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Acknowledge Paste": {
+      "main": [
+        [
+          {
+            "node": "Prepare Transcript",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract From File": {
+      "main": [
+        [
+          {
+            "node": "Acknowledge Paste",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Already Saved": {
+      "main": [
+        [
+          {
+            "node": "Already In Vault?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Already In Vault?": {
+      "main": [
+        [
+          {
+            "node": "Send Duplicate Notice",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Frames Candidate?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Summary": {
+      "main": [
+        [
+          {
+            "node": "Record In Vault Index",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Download Telegram File": {
+      "main": [
+        [
+          {
+            "node": "Extract From File",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Acknowledge Article": {
+      "main": [
+        [
+          {
+            "node": "Fetch Article",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Article": {
+      "main": [
+        [
+          {
+            "node": "Extract Article Text",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Article Text": {
+      "main": [
+        [
+          {
+            "node": "Prepare Transcript",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record In Vault Index": {
+      "main": [
+        [
+          {
+            "node": "Get Vault Index",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Vault Index": {
+      "main": [
+        [
+          {
+            "node": "Append Index Entry",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Transcript": {
+      "main": [
+        [
+          {
+            "node": "Transcript Usable?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Transcript Usable?": {
+      "main": [
+        [
+          {
+            "node": "Check Already Saved",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Send Empty Notice",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Screenshot Text": {
+      "main": [
+        [
+          {
+            "node": "Vision Found Text?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Vision Found Text?": {
+      "main": [
+        [
+          {
+            "node": "Prepare Transcript",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Restore Image Binary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Restore Image Binary": {
+      "main": [
+        [
+          {
+            "node": "Read Screenshot (Claude)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Screenshot (Claude)": {
+      "main": [
+        [
+          {
+            "node": "Prepare Transcript",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Vault Markdown": {
+      "main": [
+        [
+          {
+            "node": "Extraction Failed?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extraction Failed?": {
+      "main": [
+        [
+          {
+            "node": "Send Not Saved",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Check Path Free",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Path Free": {
+      "main": [
+        [
+          {
+            "node": "Resolve Note Path",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Resolve Note Path": {
+      "main": [
+        [
+          {
+            "node": "Commit to Vault",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Append Index Entry": {
+      "main": [
+        [
+          {
+            "node": "Index Content Ready?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Index Content Ready?": {
+      "main": [
+        [
+          {
+            "node": "Commit Vault Index",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Send Index Warning",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Commit Vault Index": {
+      "main": [
+        null,
+        [
+          {
+            "node": "Index Retry Left?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Index Retry Left?": {
+      "main": [
+        [
+          {
+            "node": "Wait Before Index Retry",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Send Index Warning",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait Before Index Retry": {
+      "main": [
+        [
+          {
+            "node": "Get Vault Index",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record Screenshot Part": {
+      "main": [
+        [
+          {
+            "node": "Wait For Album Parts",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait For Album Parts": {
+      "main": [
+        [
+          {
+            "node": "Get Album Parts",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Album Parts": {
+      "main": [
+        [
+          {
+            "node": "Pick Album Leader",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Pick Album Leader": {
+      "main": [
+        [
+          {
+            "node": "Acknowledge Screenshot",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Acknowledge Screenshot": {
+      "main": [
+        [
+          {
+            "node": "Split Screenshot Files",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Split Screenshot Files": {
+      "main": [
+        [
+          {
+            "node": "Download Telegram Photo",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Download Telegram Photo": {
+      "main": [
+        [
+          {
+            "node": "Combine Screenshots",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Combine Screenshots": {
+      "main": [
+        [
+          {
+            "node": "Read Screenshot Text",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Local Whisper": {
+      "main": [
+        [
+          {
+            "node": "Local Text OK?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Restore Audio Binary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Local Text OK?": {
+      "main": [
+        [
+          {
+            "node": "Prepare Transcript",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Restore Audio Binary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Restore Audio Binary": {
+      "main": [
+        [
+          {
+            "node": "Transcribe Audio",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Acknowledge Receipt": {
+      "main": [
+        [
+          {
+            "node": "Is YouTube?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is YouTube?": {
+      "main": [
+        [
+          {
+            "node": "YouTube Captions",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Fetch Audio",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "YouTube Captions": {
+      "main": [
+        [
+          {
+            "node": "Captions OK?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Fetch Audio",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Captions OK?": {
+      "main": [
+        [
+          {
+            "node": "Prepare Transcript",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Fetch Audio",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "From Other Workflow": {
+      "main": [
+        [
+          {
+            "node": "Parse and Validate Link",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse and Validate Link": {
+      "main": [
+        [
+          {
+            "node": "Caller Video Link?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Caller Video Link?": {
+      "main": [
+        [
+          {
+            "node": "Vault Lookup Key",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Route by Mode",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Vault Lookup Key": {
+      "main": [
+        [
+          {
+            "node": "Check Vault Early",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Vault Early": {
+      "main": [
+        [
+          {
+            "node": "Not In Vault Yet?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Not In Vault Yet?": {
+      "main": [
+        [
+          {
+            "node": "Resume Link Route",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Resume Link Route": {
+      "main": [
+        [
+          {
+            "node": "Route by Mode",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Frames Candidate?": {
+      "main": [
+        [
+          {
+            "node": "Classify Video Type",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Attach Frame Notes",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Classify Video Type": {
+      "main": [
+        [
+          {
+            "node": "Is Screen Video?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is Screen Video?": {
+      "main": [
+        [
+          {
+            "node": "Get Frames",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Attach Frame Notes",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Frames": {
+      "main": [
+        [
+          {
+            "node": "Frames To Binary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Frames To Binary": {
+      "main": [
+        [
+          {
+            "node": "Has Frames?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has Frames?": {
+      "main": [
+        [
+          {
+            "node": "Read Frames (Claude)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Attach Frame Notes",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Frames (Claude)": {
+      "main": [
+        [
+          {
+            "node": "Attach Frame Notes",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Attach Frame Notes": {
+      "main": [
+        [
+          {
+            "node": "Structure Learning Note",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate"
+  }
+}
